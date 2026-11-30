@@ -275,8 +275,8 @@ set_ssh_key(){
     rm -f -- "$temp_key"
 
     if ! mkdir -p "$key_dir" || ! chmod 700 "$key_dir" || \
-       ! backup_dir=$(mktemp -d "${key_dir}/.netkit-key-backup.XXXXXX"); then
-        error "无法创建 SSH 密钥备份目录。"
+       ! backup_dir=$(mktemp -d); then
+        error "无法准备 SSH 密钥目录或临时回滚目录。"
         pause
         return 0
     fi
@@ -284,6 +284,9 @@ set_ssh_key(){
     if ! cp -p "$config_file" "${backup_dir}/sshd_config" || \
        { (( had_keys == 1 )) && ! cp -p "${key_dir}/authorized_keys" "${backup_dir}/authorized_keys"; }; then
         error "SSH 配置备份失败，现有密钥和登录设置未修改。"
+        if ! rm -f -- "${backup_dir}/sshd_config" "${backup_dir}/authorized_keys" || ! rmdir -- "$backup_dir"; then
+            warning "无法清理临时回滚目录：${backup_dir}。"
+        fi
         pause
         return 0
     fi
@@ -310,14 +313,17 @@ set_ssh_key(){
             fi
         else
             error "SSH 密钥设置失败，自动恢复不完整，请使用备份恢复。"
+            path_kv "临时回滚目录:" "$backup_dir"
+            pause
+            return 0
         fi
-        path_kv "备份目录:" "$backup_dir"
-        pause
-        return 0
+    else
+        success "SSH 公钥已校验并添加，原有公钥已保留，全局密码登录配置已关闭。"
     fi
 
-    success "SSH 公钥已校验并添加，原有公钥已保留，全局密码登录配置已关闭。"
-    path_kv "备份目录:" "$backup_dir"
+    if ! rm -f -- "${backup_dir}/sshd_config" "${backup_dir}/authorized_keys" || ! rmdir -- "$backup_dir"; then
+        warning "无法清理临时回滚目录：${backup_dir}。"
+    fi
     pause
 }
 
