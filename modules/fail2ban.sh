@@ -27,7 +27,12 @@ install_fail2ban(){
         return 0
     fi
 
-    cat > /etc/fail2ban/jail.local <<EOF
+    if ! (
+        transaction_begin || exit 1
+        transaction_save /etc/fail2ban/jail.local || exit 1
+        transaction_save_service fail2ban
+        transaction_pending=1
+        cat > /etc/fail2ban/jail.local <<EOF || exit 1
 [DEFAULT]
 ignoreip = 127.0.0.1/8 ::1
 bantime = 604800
@@ -42,7 +47,17 @@ maxretry = 3
 bantime = 604800
 EOF
 
-    if ! systemctl enable fail2ban || ! systemctl restart fail2ban; then
+        fail2ban-client -t || exit 1
+        systemctl enable fail2ban && systemctl restart fail2ban || exit 1
+        for attempt in 1 2 3 4 5; do
+            if systemctl is-active --quiet fail2ban && fail2ban-client status sshd >/dev/null 2>&1; then
+                transaction_pending=0
+                break
+            fi
+            sleep 1
+        done
+        (( transaction_pending == 0 )) || exit 1
+    ); then
         error "Fail2Ban 服务启动失败，请检查 systemctl status fail2ban。"
         pause
         return

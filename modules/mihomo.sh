@@ -88,14 +88,16 @@ rebuild_or_stop_mihomo(){
             error "Mihomo 配置重建失败。"
             return 1
         fi
-        if ! systemctl restart "$MIHOMO_SERVICE"; then
+        if ! systemctl restart "$MIHOMO_SERVICE" || ! systemctl is-active --quiet "$MIHOMO_SERVICE"; then
             error "Mihomo 配置已重建，但服务重启失败。"
             return 1
         fi
         success "Mihomo 配置已重建并重启。"
     else
-        rm -f "${MIHOMO_DIR}/config.yaml"
-        systemctl stop "$MIHOMO_SERVICE" 2>/dev/null || true
+        rm -f "${MIHOMO_DIR}/config.yaml" || return 1
+        if systemctl is-active --quiet "$MIHOMO_SERVICE"; then
+            systemctl stop "$MIHOMO_SERVICE" || return 1
+        fi
         warning "已无协议配置，Mihomo 已停止。"
     fi
 }
@@ -233,19 +235,22 @@ remove_mihomo_hysteria2_port_hopping(){
         fi
     fi
 
-    systemctl disable --now "${MIHOMO_HY2_HOP_SERVICE}" >/dev/null 2>&1 || true
-    if [[ -r "${MIHOMO_HY2_HOP_SCRIPT}" ]]; then
+    if [[ -e "/etc/systemd/system/${MIHOMO_HY2_HOP_SERVICE}" ]] || \
+       systemctl is-active --quiet "${MIHOMO_HY2_HOP_SERVICE}"; then
+        systemctl disable --now "${MIHOMO_HY2_HOP_SERVICE}" >/dev/null || return 1
+    fi
+    if [[ -r "${MIHOMO_HY2_HOP_SCRIPT}" ]] && command -v nft >/dev/null 2>&1; then
         bash "${MIHOMO_HY2_HOP_SCRIPT}" stop \
             "${hop_start}" "${hop_end}" "${listener_port}" \
-            >/dev/null 2>&1 || true
+            >/dev/null || return 1
     fi
     rm -f "/etc/systemd/system/${MIHOMO_HY2_HOP_SERVICE}" \
         "/etc/systemd/system/mihomo.service.d/hysteria2-port-hopping.conf" \
-        "${MIHOMO_HY2_HOP_STATE}"
+        "${MIHOMO_HY2_HOP_STATE}" || return 1
     rmdir /etc/systemd/system/mihomo.service.d >/dev/null 2>&1 || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    remove_ufw_port_rule "${hop_start}:${hop_end}" udp
-    remove_ufw_port_rule "20000:50000" udp
+    systemctl daemon-reload >/dev/null || return 1
+    remove_ufw_port_rule "${hop_start}:${hop_end}" udp || return 1
+    remove_ufw_port_rule "20000:50000" udp || return 1
     remove_ufw_port_rule "${listener_port}" udp
 }
 
@@ -258,7 +263,7 @@ remove_mihomo_hysteria2_assets(){
                 return 1
                 ;;
         esac
-        rm -rf -- "${MIHOMO_HY2_SELF_SIGNED_DIR}"
+        rm -rf -- "${MIHOMO_HY2_SELF_SIGNED_DIR}" || return 1
         rmdir "${MIHOMO_DIR}/certs" >/dev/null 2>&1 || true
         success "HY2 自签证书、私钥和域名记录已删除；下次安装会生成新的指纹。"
     fi
@@ -271,26 +276,13 @@ remove_mihomo_hysteria2_assets(){
                 return 1
                 ;;
         esac
-        rm -rf -- "${MIHOMO_HY2_MASQUERADE_DIR}"
+        rm -rf -- "${MIHOMO_HY2_MASQUERADE_DIR}" || return 1
         success "HY2 本地静态网页已删除。"
     fi
 }
 
 uninstall_mihomo_hysteria2(){
-    local port
-
-    header "卸载 Mihomo Hysteria2"
-    warning "正在卸载 Mihomo Hysteria2..."
-    port=$(yaml_number_field "${MIHOMO_PROTOCOL_DIR}/hysteria2.yaml" "port")
-    remove_mihomo_hysteria2_port_hopping "${port:-${MIHOMO_HY2_HOP_START}}"
-    rm -f "${MIHOMO_PROTOCOL_DIR}/hysteria2.yaml" "${MIHOMO_CLIENT_DIR}/hysteria2.txt"
-    if ! rebuild_or_stop_mihomo; then
-        pause
-        return
-    fi
-    remove_mihomo_hysteria2_assets
-    success "Mihomo Hysteria2 已卸载。"
-    pause
+    uninstall_mihomo_protocol hysteria2 Hysteria2 udp
 }
 
 remove_mihomo_anytls_assets(){
@@ -306,41 +298,62 @@ remove_mihomo_anytls_assets(){
             ;;
     esac
 
-    rm -rf -- "${MIHOMO_ANYTLS_SELF_SIGNED_DIR}"
+    rm -rf -- "${MIHOMO_ANYTLS_SELF_SIGNED_DIR}" || return 1
     rmdir "${MIHOMO_DIR}/certs" >/dev/null 2>&1 || true
     success "AnyTLS 自签证书、私钥和域名记录已删除；下次安装会生成新的指纹。"
 }
 
 uninstall_mihomo_anytls(){
-    local port
-
-    header "卸载 Mihomo AnyTLS"
-    warning "正在卸载 Mihomo AnyTLS..."
-    port=$(yaml_number_field "${MIHOMO_PROTOCOL_DIR}/anytls.yaml" "port")
-    rm -f "${MIHOMO_PROTOCOL_DIR}/anytls.yaml" "${MIHOMO_CLIENT_DIR}/anytls.txt"
-    if ! rebuild_or_stop_mihomo; then
-        pause
-        return
-    fi
-    remove_ufw_port_rule "$port" tcp
-    remove_mihomo_anytls_assets
-    success "Mihomo AnyTLS 已卸载。"
-    pause
+    uninstall_mihomo_protocol anytls AnyTLS tcp
 }
 
 uninstall_mihomo_shadowsocks(){
-    local port
+    uninstall_mihomo_protocol shadowsocks Shadowsocks tcp udp
+}
 
-    header "卸载 Mihomo Shadowsocks"
-    warning "正在卸载 Mihomo Shadowsocks..."
-    port=$(yaml_number_field "${MIHOMO_PROTOCOL_DIR}/shadowsocks.yaml" "port")
-    rm -f "${MIHOMO_PROTOCOL_DIR}/shadowsocks.yaml" "${MIHOMO_CLIENT_DIR}/shadowsocks.txt"
-    if ! rebuild_or_stop_mihomo; then
+uninstall_mihomo_protocol(){
+    local protocol="$1" name="$2" transport port
+    shift 2
+    local protocol_file="${MIHOMO_PROTOCOL_DIR}/${protocol}.yaml"
+    local client_file="${MIHOMO_CLIENT_DIR}/${protocol}.txt"
+
+    header "卸载 Mihomo ${name}"
+    port=$(yaml_number_field "$protocol_file" port)
+    if ! (
+        transaction_begin || exit 1
+        transaction_save "$protocol_file" "$client_file" "${MIHOMO_DIR}/config.yaml" || exit 1
+        transaction_save_firewall || exit 1
+        if [[ "$protocol" == hysteria2 ]]; then
+            transaction_save "$MIHOMO_HY2_SELF_SIGNED_DIR" "$MIHOMO_HY2_MASQUERADE_DIR" \
+                "/etc/systemd/system/${MIHOMO_HY2_HOP_SERVICE}" \
+                /etc/systemd/system/mihomo.service.d/hysteria2-port-hopping.conf \
+                "$MIHOMO_HY2_HOP_STATE" || exit 1
+            transaction_save_service "$MIHOMO_HY2_HOP_SERVICE"
+            transaction_reload_units=1
+        elif [[ "$protocol" == anytls ]]; then
+            transaction_save "$MIHOMO_ANYTLS_SELF_SIGNED_DIR" || exit 1
+        fi
+        transaction_save_service "$MIHOMO_SERVICE"
+        transaction_pending=1
+        if [[ "$protocol" == hysteria2 ]]; then
+            remove_mihomo_hysteria2_port_hopping "${port:-${MIHOMO_HY2_HOP_START}}" || exit 1
+        fi
+        rm -f -- "$protocol_file" "$client_file" || exit 1
+        rebuild_or_stop_mihomo || exit 1
+        for transport in "$@"; do
+            remove_ufw_port_rule "$port" "$transport" || exit 1
+        done
+        case "$protocol" in
+            hysteria2) remove_mihomo_hysteria2_assets || exit 1 ;;
+            anytls) remove_mihomo_anytls_assets || exit 1 ;;
+        esac
+        transaction_pending=0
+    ); then
+        error "Mihomo ${name} 卸载未完成。"
         pause
-        return
+        return 0
     fi
-    remove_ufw_port_rule "$port" tcp
-    remove_ufw_port_rule "$port" udp
+    success "Mihomo ${name} 已卸载。"
     pause
 }
 

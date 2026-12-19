@@ -6,6 +6,7 @@ SCRIPT_DIR="/root/netkit"
 
 # shellcheck source=/root/netkit/lib/output.sh
 source "${SCRIPT_DIR}/lib/output.sh"
+source "${SCRIPT_DIR}/lib/config-transaction.sh"
 
 MIHOMO_DIR="/etc/mihomo"
 CONFIG_FILE="${MIHOMO_DIR}/config.yaml"
@@ -13,20 +14,6 @@ PROTOCOL_CONFIG="${MIHOMO_DIR}/protocols/shadowsocks.yaml"
 CLIENT_FILE="${MIHOMO_DIR}/client/shadowsocks.txt"
 BUILD_CONFIG_SCRIPT="${SCRIPT_DIR}/config/mihomo-build-config.sh"
 METHOD="2022-blake3-aes-256-gcm"
-
-rollback_config(){
-    if [[ -n "$PROTOCOL_BACKUP" && -f "$PROTOCOL_BACKUP" ]]; then
-        mv "$PROTOCOL_BACKUP" "$PROTOCOL_CONFIG"
-    else
-        rm -f "$PROTOCOL_CONFIG"
-    fi
-
-    if [[ -n "$CONFIG_BACKUP" && -f "$CONFIG_BACKUP" ]]; then
-        mv "$CONFIG_BACKUP" "$CONFIG_FILE"
-    else
-        rm -f "$CONFIG_FILE"
-    fi
-}
 
 for package in curl openssl coreutils iproute2; do
     if ! dpkg -s "$package" >/dev/null 2>&1; then
@@ -62,17 +49,11 @@ fi
 
 OLD_PORT=$(yaml_number_field "$PROTOCOL_CONFIG" "port")
 
-PROTOCOL_BACKUP=""
-if [[ -f "$PROTOCOL_CONFIG" ]]; then
-    PROTOCOL_BACKUP="${PROTOCOL_CONFIG}.bak.$$"
-    cp "$PROTOCOL_CONFIG" "$PROTOCOL_BACKUP"
-fi
-
-CONFIG_BACKUP=""
-if [[ -f "$CONFIG_FILE" ]]; then
-    CONFIG_BACKUP="${CONFIG_FILE}.bak.$$"
-    cp "$CONFIG_FILE" "$CONFIG_BACKUP"
-fi
+transaction_begin
+transaction_save "$PROTOCOL_CONFIG" "$CONFIG_FILE" "$CLIENT_FILE"
+transaction_save_service mihomo
+transaction_save_firewall
+transaction_pending=1
 
 info "正在写入 Mihomo Shadowsocks Listener..."
 cat > "$PROTOCOL_CONFIG" <<EOF
@@ -85,10 +66,7 @@ cat > "$PROTOCOL_CONFIG" <<EOF
     udp: true
 EOF
 
-if ! bash "$BUILD_CONFIG_SCRIPT"; then
-    rollback_config
-    exit 1
-fi
+bash "$BUILD_CONFIG_SCRIPT"
 
 if command -v ufw >/dev/null 2>&1; then
     ufw allow "${PORT}/tcp" comment "Mihomo Shadowsocks TCP" >/dev/null
@@ -96,38 +74,9 @@ if command -v ufw >/dev/null 2>&1; then
 fi
 
 info "正在启动 Mihomo..."
-if ! systemctl restart mihomo; then
-    rollback_config
-    systemctl restart mihomo 2>/dev/null || true
-    if [[ "$OLD_PORT" != "$PORT" ]]; then
-        remove_ufw_port_rule "$PORT" tcp
-        remove_ufw_port_rule "$PORT" udp
-    fi
-    error "Mihomo 启动失败。"
-    journalctl -u mihomo -n 20 --no-pager
-    exit 1
-fi
-
+systemctl restart mihomo
 sleep 1
-if ! systemctl is-active --quiet mihomo; then
-    rollback_config
-    systemctl restart mihomo 2>/dev/null || true
-    if [[ "$OLD_PORT" != "$PORT" ]]; then
-        remove_ufw_port_rule "$PORT" tcp
-        remove_ufw_port_rule "$PORT" udp
-    fi
-    error "Mihomo 启动失败。"
-    journalctl -u mihomo -n 20 --no-pager
-    exit 1
-fi
-
-[[ -n "$PROTOCOL_BACKUP" ]] && rm -f "$PROTOCOL_BACKUP"
-[[ -n "$CONFIG_BACKUP" ]] && rm -f "$CONFIG_BACKUP"
-
-if [[ -n "$OLD_PORT" && "$OLD_PORT" != "$PORT" ]]; then
-    remove_ufw_port_rule "$OLD_PORT" tcp
-    remove_ufw_port_rule "$OLD_PORT" udp
-fi
+systemctl is-active --quiet mihomo
 
 SS_BASE64=$(printf "%s:%s" "$METHOD" "$PASSWORD" | base64 | tr '/+' '_-' | tr -d '=\n')
 LINK_HOST=$(uri_host "$SERVER_IP")
@@ -149,6 +98,12 @@ Mihomo / Clash:
   password: ${YAML_PASSWORD}
   udp: true
 EOF
+
+if [[ -n "$OLD_PORT" && "$OLD_PORT" != "$PORT" ]]; then
+    remove_ufw_port_rule "$OLD_PORT" tcp
+    remove_ufw_port_rule "$OLD_PORT" udp
+fi
+transaction_pending=0
 
 banner "Mihomo Shadowsocks 安装成功" "$GREEN"
 kv "Server IP :" "$SERVER_IP"

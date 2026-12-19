@@ -7,6 +7,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="/root/netkit"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/lib/output.sh"
+source "${SCRIPT_DIR}/lib/config-transaction.sh"
 
 MIHOMO_DIR="/etc/mihomo"
 CONFIG_FILE="${MIHOMO_DIR}/config.yaml"
@@ -27,8 +28,6 @@ DOMAIN=""
 SERVER_IP=""
 CERT_FINGERPRINT=""
 OLD_PORT=""
-PROTOCOL_BACKUP=""
-CONFIG_BACKUP=""
 
 check_root(){
     if [[ "${EUID}" -ne 0 ]]; then
@@ -276,31 +275,6 @@ prompt_port(){
     done
 }
 
-backup_configs(){
-    if [[ -f "${PROTOCOL_CONFIG}" ]]; then
-        PROTOCOL_BACKUP="${PROTOCOL_CONFIG}.bak.$$"
-        cp -a "${PROTOCOL_CONFIG}" "${PROTOCOL_BACKUP}"
-    fi
-    if [[ -f "${CONFIG_FILE}" ]]; then
-        CONFIG_BACKUP="${CONFIG_FILE}.bak.$$"
-        cp -a "${CONFIG_FILE}" "${CONFIG_BACKUP}"
-    fi
-}
-
-rollback_config(){
-    if [[ -n "${PROTOCOL_BACKUP}" && -f "${PROTOCOL_BACKUP}" ]]; then
-        mv -f "${PROTOCOL_BACKUP}" "${PROTOCOL_CONFIG}"
-    else
-        rm -f "${PROTOCOL_CONFIG}"
-    fi
-
-    if [[ -n "${CONFIG_BACKUP}" && -f "${CONFIG_BACKUP}" ]]; then
-        mv -f "${CONFIG_BACKUP}" "${CONFIG_FILE}"
-    else
-        rm -f "${CONFIG_FILE}"
-    fi
-}
-
 write_protocol_config(){
     local yaml_password=""
     local yaml_cert=""
@@ -327,32 +301,15 @@ write_protocol_config(){
 }
 
 apply_config(){
-    local new_firewall_rule=0
-
-    if ! bash "${BUILD_CONFIG_SCRIPT}"; then
-        rollback_config
-        error "Mihomo AnyTLS 配置验证失败，已恢复原配置。"
-        exit 1
-    fi
+    bash "$BUILD_CONFIG_SCRIPT"
 
     if command -v ufw >/dev/null 2>&1; then
-        if [[ "${PORT}" != "${OLD_PORT}" ]]; then
-            new_firewall_rule=1
-        fi
         ufw allow "${PORT}/tcp" comment "Mihomo AnyTLS TCP" >/dev/null
     fi
 
     info "正在启动 Mihomo..."
-    if ! systemctl restart mihomo || ! systemctl is-active --quiet mihomo; then
-        rollback_config
-        systemctl restart mihomo 2>/dev/null || true
-        if (( new_firewall_rule == 1 )); then
-            remove_ufw_port_rule "${PORT}" tcp
-        fi
-        error "Mihomo 启动失败，已恢复原配置。"
-        journalctl -u mihomo -n 20 --no-pager 2>/dev/null || true
-        exit 1
-    fi
+    systemctl restart mihomo
+    systemctl is-active --quiet mihomo
 
     if [[ -n "${OLD_PORT}" && "${OLD_PORT}" != "${PORT}" ]]; then
         remove_ufw_port_rule "${OLD_PORT}" tcp
@@ -397,11 +354,6 @@ write_client_info(){
     chmod 600 "${CLIENT_FILE}"
 }
 
-cleanup_backups(){
-    [[ -z "${PROTOCOL_BACKUP}" ]] || rm -f "${PROTOCOL_BACKUP}"
-    [[ -z "${CONFIG_BACKUP}" ]] || rm -f "${CONFIG_BACKUP}"
-}
-
 show_result(){
     local anytls_link=""
     anytls_link="$(sed -n '/^AnyTLS Link:$/ {n;p;q;}' "${CLIENT_FILE}")"
@@ -440,6 +392,11 @@ main(){
     mkdir -p "${MIHOMO_DIR}/protocols" "${MIHOMO_DIR}/client"
     OLD_PORT="$(yaml_number_field "${PROTOCOL_CONFIG}" "port")"
     prompt_port
+    transaction_begin
+    transaction_save "$PROTOCOL_CONFIG" "$CONFIG_FILE" "$CLIENT_FILE" "$SELF_SIGNED_DIR"
+    transaction_save_service mihomo
+    transaction_save_firewall
+    transaction_pending=1
     prepare_self_signed_certificate
     get_server_ip
     info "自签模式使用 VPS IP 连接；SNI ${DOMAIN} 无需配置 A/AAAA 记录。"
@@ -448,11 +405,10 @@ main(){
         error "AnyTLS 密码生成失败。"
         exit 1
     fi
-    backup_configs
     write_protocol_config
     apply_config
     write_client_info
-    cleanup_backups
+    transaction_pending=0
     show_result
 }
 

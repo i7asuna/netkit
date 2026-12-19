@@ -8,6 +8,7 @@ SCRIPT_DIR="${NETKIT_ROOT:-/root/netkit}"
 source "${SCRIPT_DIR}/lib/output.sh"
 # shellcheck source=/root/netkit/lib/common.sh
 source "${SCRIPT_DIR}/lib/common.sh"
+source "${SCRIPT_DIR}/lib/config-transaction.sh"
 # shellcheck source=/root/netkit/modules/mihomo.sh
 source "${SCRIPT_DIR}/modules/mihomo.sh"
 # shellcheck source=/root/netkit/modules/ssh.sh

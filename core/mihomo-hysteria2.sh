@@ -7,6 +7,7 @@ set -Eeuo pipefail
 SCRIPT_DIR="/root/netkit"
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/lib/output.sh"
+source "${SCRIPT_DIR}/lib/config-transaction.sh"
 
 MIHOMO_DIR="/etc/mihomo"
 MIHOMO_CONFIG="${MIHOMO_DIR}/config.yaml"
@@ -49,11 +50,6 @@ CERT_FINGERPRINT=""
 OLD_PORT=""
 OLD_HOP_START=""
 OLD_HOP_END=""
-PROTOCOL_BACKUP=""
-CONFIG_BACKUP=""
-SERVICE_BACKUP=""
-UFW_RULE_ADDED=0
-HAD_OLD_CONFIG=0
 
 trap 'rc=$?; echo; err "Hysteria2 配置失败：第 ${LINENO} 行，命令：${BASH_COMMAND}（退出码：${rc}）"; exit "${rc}"' ERR
 
@@ -444,25 +440,9 @@ read_old_hop_range() {
 
 read_old_port() {
     if [[ -f "${PROTOCOL_CONFIG}" ]]; then
-        HAD_OLD_CONFIG=1
         OLD_PORT="$(yaml_number_field "${PROTOCOL_CONFIG}" "port" || true)"
         [[ -n "${OLD_PORT}" ]] || { err "无法读取现有 Hysteria2 监听端口"; exit 1; }
         read_old_hop_range
-    fi
-}
-
-backup_configs() {
-    if [[ -f "${PROTOCOL_CONFIG}" ]]; then
-        PROTOCOL_BACKUP="$(mktemp /tmp/netkit-hysteria2.XXXXXX.yaml)"
-        cp -a "${PROTOCOL_CONFIG}" "${PROTOCOL_BACKUP}"
-    fi
-    if [[ -f "${MIHOMO_CONFIG}" ]]; then
-        CONFIG_BACKUP="$(mktemp /tmp/netkit-mihomo-config.XXXXXX.yaml)"
-        cp -a "${MIHOMO_CONFIG}" "${CONFIG_BACKUP}"
-    fi
-    if [[ -f "${HOP_SERVICE_FILE}" ]]; then
-        SERVICE_BACKUP="$(mktemp /tmp/netkit-hysteria2-service.XXXXXX)"
-        cp -a "${HOP_SERVICE_FILE}" "${SERVICE_BACKUP}"
     fi
 }
 
@@ -508,7 +488,9 @@ write_protocol_config() {
 
 install_port_hopping() {
     info "配置 Hysteria2 UDP 跳跃端口 ${HOP_START}-${HOP_END}..."
-    systemctl stop "${HOP_SERVICE}" >/dev/null 2>&1 || true
+    if systemctl is-active --quiet "${HOP_SERVICE}"; then
+        systemctl stop "${HOP_SERVICE}"
+    fi
     mkdir -p "${HOP_DROPIN_DIR}"
 
     cat > "${HOP_SERVICE_FILE}" <<EOF
@@ -540,92 +522,22 @@ EOF
     systemctl restart "${HOP_SERVICE}"
 }
 
-remove_port_hopping() {
-    systemctl disable --now "${HOP_SERVICE}" >/dev/null 2>&1 || true
-    bash "${HOP_HELPER}" stop "${HOP_START}" "${HOP_END}" "${PORT}" >/dev/null 2>&1 || true
-    rm -f "${HOP_SERVICE_FILE}" "${HOP_DROPIN_FILE}"
-    rmdir "${HOP_DROPIN_DIR}" >/dev/null 2>&1 || true
-    systemctl daemon-reload >/dev/null 2>&1 || true
-}
-
-restore_old_port_hopping() {
-    if [[ -z "${SERVICE_BACKUP}" || ! -f "${SERVICE_BACKUP}" ]]; then
-        remove_port_hopping
-        return 0
-    fi
-
-    systemctl stop "${HOP_SERVICE}" >/dev/null 2>&1 || true
-    cp -a "${SERVICE_BACKUP}" "${HOP_SERVICE_FILE}"
-    systemctl daemon-reload >/dev/null 2>&1 || true
-    systemctl enable "${HOP_SERVICE}" >/dev/null 2>&1 || true
-    systemctl restart "${HOP_SERVICE}" >/dev/null 2>&1 || true
-}
-
-remove_hop_ufw_rule() {
-    command -v ufw >/dev/null 2>&1 || return 0
-    remove_ufw_port_rule "${HOP_START}:${HOP_END}" udp
-}
-
-rollback() {
-    warn "正在回滚 Hysteria2 配置..."
-
-    if [[ -n "${PROTOCOL_BACKUP}" && -f "${PROTOCOL_BACKUP}" ]]; then
-        cp -a "${PROTOCOL_BACKUP}" "${PROTOCOL_CONFIG}"
-    else
-        rm -f "${PROTOCOL_CONFIG}"
-    fi
-
-    if [[ -n "${CONFIG_BACKUP}" && -f "${CONFIG_BACKUP}" ]]; then
-        cp -a "${CONFIG_BACKUP}" "${MIHOMO_CONFIG}"
-    else
-        "${BUILD_CONFIG_SCRIPT}" >/dev/null 2>&1 || true
-    fi
-
-    if (( UFW_RULE_ADDED == 1 )); then
-        remove_hop_ufw_rule
-    fi
-    if (( HAD_OLD_CONFIG == 1 )); then
-        restore_old_port_hopping
-    else
-        remove_port_hopping
-    fi
-
-    systemctl restart mihomo >/dev/null 2>&1 || true
-}
-
 apply_config() {
     info "构建并验证 Mihomo 配置..."
-    if ! "${BUILD_CONFIG_SCRIPT}"; then
-        rollback
-        err "Mihomo 配置验证失败，已恢复原配置"
-        exit 1
-    fi
-
-    if ! install_port_hopping; then
-        rollback
-        err "Hysteria2 端口跳跃规则配置失败，已恢复原配置"
-        exit 1
-    fi
+    "${BUILD_CONFIG_SCRIPT}"
+    transaction_stop_unit="$HOP_SERVICE"
+    install_port_hopping
 
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
         if ! ufw status 2>/dev/null | grep -Fq "${HOP_START}:${HOP_END}/udp"; then
             info "放行 Hysteria2 UDP 跳跃端口 ${HOP_START}-${HOP_END}..."
             ufw allow "${HOP_START}:${HOP_END}/udp" comment "Mihomo Hysteria2 UDP Hopping" >/dev/null
-            UFW_RULE_ADDED=1
         fi
     fi
 
-    if ! systemctl restart mihomo; then
-        rollback
-        err "Mihomo 启动失败，已恢复原配置"
-        exit 1
-    fi
-
-    if ! systemctl is-active --quiet mihomo; then
-        rollback
-        err "Mihomo 服务未正常运行，已恢复原配置"
-        exit 1
-    fi
+    systemctl restart mihomo
+    systemctl is-active --quiet mihomo
+    systemctl is-active --quiet "${HOP_SERVICE}"
 }
 
 remove_old_firewall_rule() {
@@ -690,12 +602,6 @@ write_client_info() {
     chmod 600 "${CLIENT_FILE}"
 }
 
-cleanup_backups() {
-    [[ -z "${PROTOCOL_BACKUP}" ]] || rm -f "${PROTOCOL_BACKUP}"
-    [[ -z "${CONFIG_BACKUP}" ]] || rm -f "${CONFIG_BACKUP}"
-    [[ -z "${SERVICE_BACKUP}" ]] || rm -f "${SERVICE_BACKUP}"
-}
-
 show_result() {
     local hy2_link
     local mode_text=""
@@ -749,21 +655,28 @@ main() {
     install_dependencies
     check_mihomo
     get_server_ip
-    prepare_self_signed_certificate
-    info "自签模式使用 VPS IP 连接；SNI ${DOMAIN} 无需配置 A/AAAA 记录"
     read_old_port
     prompt_hop_range
     prompt_hy2_mode
+    transaction_begin
+    transaction_save "$PROTOCOL_CONFIG" "$MIHOMO_CONFIG" "$CLIENT_FILE" "$SELF_SIGNED_DIR" \
+        "$MASQUERADE_DIR" "$HOP_SERVICE_FILE" "$HOP_DROPIN_FILE" "$HOP_STATE_FILE" "${HOP_STATE_FILE}.tmp.$$"
+    transaction_save_service "$HOP_SERVICE"
+    transaction_save_service mihomo
+    transaction_save_firewall
+    transaction_reload_units=1
+    transaction_pending=1
+    prepare_self_signed_certificate
+    info "自签模式使用 VPS IP 连接；SNI ${DOMAIN} 无需配置 A/AAAA 记录"
     write_masquerade_site
     PASSWORD="$(openssl rand -hex 32)"
-    backup_configs
     write_protocol_config
     apply_config
     cleanup_unused_masquerade_site
     remove_old_firewall_rule
     write_hop_state
     write_client_info
-    cleanup_backups
+    transaction_pending=0
     show_result
 }
 

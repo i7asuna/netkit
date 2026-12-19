@@ -310,18 +310,18 @@ configure_mtu(){
             return
         fi
 
-        info "Updating ${config_file}..."
-
-        if ! update_interfaces_mtu "$interface" "$new_mtu" "$config_file"; then
-            error "Failed to update ${config_file}."
-            pause
-            return
-        fi
-
-        info "Applying MTU immediately..."
-
-        if ! ip link set dev "$interface" mtu "$new_mtu"; then
-            error "Failed to apply MTU ${new_mtu} to ${interface}."
+        if ! (
+            transaction_begin || exit 1
+            transaction_save "$config_file" || exit 1
+            transaction_pending=1
+            update_interfaces_mtu "$interface" "$new_mtu" "$config_file" || exit 1
+            if [[ "$current_mtu" =~ ^[0-9]+$ ]]; then
+                transaction_runtime_restore=(ip link set dev "$interface" mtu "$current_mtu")
+            fi
+            ip link set dev "$interface" mtu "$new_mtu" || exit 1
+            transaction_pending=0
+        ); then
+            error "Failed to update MTU on ${interface}."
             pause
             return
         fi

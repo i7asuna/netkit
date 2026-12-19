@@ -90,30 +90,39 @@ remove_ufw_port_rule(){
     [[ "$protocol" == "tcp" || "$protocol" == "udp" ]] || return 0
     command -v ufw >/dev/null 2>&1 || return 0
 
-    if status_output=$(ufw status numbered 2>/dev/null); then
+    status_output=$(LC_ALL=C ufw status numbered) || return 1
+    if [[ "$status_output" == 'Status: active'* ]]; then
         while IFS= read -r line; do
             if [[ "$line" =~ ^\[[[:space:]]*([0-9]+)\][[:space:]]+([0-9]+(:[0-9]+)?)(/(tcp|udp))?([[:space:]]|$) ]]; then
                 rule_number="${BASH_REMATCH[1]}"
                 rule_port="${BASH_REMATCH[2]}"
                 rule_protocol="${BASH_REMATCH[5]:-all}"
-                if [[ "$rule_port" == "$port" && "$rule_protocol" == "$protocol" ]]; then
+                if [[ "$rule_port" == "$port" && "$rule_protocol" == "$protocol" && \
+                      "$line" =~ [[:space:]]ALLOW[[:space:]] ]]; then
                     delete_rule_numbers+=("$rule_number")
                 fi
             fi
         done <<< "$status_output"
-    fi
-
-    if (( ${#delete_rule_numbers[@]} > 0 )); then
-        mapfile -t delete_rule_numbers < <(
-            printf '%s\n' "${delete_rule_numbers[@]}" | sort -rn -u
-        )
-        for rule_number in "${delete_rule_numbers[@]}"; do
-            ufw --force delete "$rule_number" >/dev/null 2>&1 || true
+        for (( rule_number=${#delete_rule_numbers[@]}-1; rule_number>=0; rule_number-- )); do
+            ufw --force delete "${delete_rule_numbers[rule_number]}" >/dev/null || return 1
         done
+        return 0
     fi
 
-    # UFW 未启用时 status numbered 不列出规则，保留规则文本删除作为后备。
-    ufw --force delete allow "${port}/${protocol}" >/dev/null 2>&1 || true
+    remove_ufw_allow_rule "${port}/${protocol}"
+}
+
+remove_ufw_allow_rule(){
+    local rule="$1" added_rule line
+    command -v ufw >/dev/null 2>&1 || return 0
+    # 先确认普通放行规则存在，缺失时无需执行删除。
+    added_rule=$(LC_ALL=C ufw show added) || return 1
+    while IFS= read -r line; do
+        if [[ "$line" == "ufw allow ${rule}" || "$line" == "ufw allow ${rule} comment "* ]]; then
+            ufw --force delete allow "$rule" >/dev/null
+            return $?
+        fi
+    done <<< "$added_rule"
 }
 
 port_in_use(){

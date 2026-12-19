@@ -38,19 +38,28 @@ configure_auto_updates(){
         return
     fi
 
-    cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+    if ! (
+        transaction_begin || exit 1
+        transaction_save /etc/apt/apt.conf.d/20auto-upgrades /etc/apt/apt.conf.d/51unattended-upgrades-reboot \
+            /etc/systemd/system/apt-daily.timer.d/override.conf \
+            /etc/systemd/system/apt-daily-upgrade.timer.d/override.conf || exit 1
+        transaction_save_service apt-daily.timer
+        transaction_save_service apt-daily-upgrade.timer
+        transaction_reload_units=1
+        transaction_pending=1
+        cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF' || exit 1
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT::Periodic::AutocleanInterval "7";
 EOF
 
-    cat > /etc/apt/apt.conf.d/51unattended-upgrades-reboot <<'EOF'
+        cat > /etc/apt/apt.conf.d/51unattended-upgrades-reboot <<'EOF' || exit 1
 Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "03:30";
 EOF
 
-    mkdir -p /etc/systemd/system/apt-daily.timer.d
-    cat > /etc/systemd/system/apt-daily.timer.d/override.conf <<'EOF'
+        mkdir -p /etc/systemd/system/apt-daily.timer.d || exit 1
+        cat > /etc/systemd/system/apt-daily.timer.d/override.conf <<'EOF' || exit 1
 [Timer]
 OnCalendar=
 OnCalendar=*-*-* 03:00:00
@@ -58,8 +67,8 @@ RandomizedDelaySec=0
 Persistent=true
 EOF
 
-    mkdir -p /etc/systemd/system/apt-daily-upgrade.timer.d
-    cat > /etc/systemd/system/apt-daily-upgrade.timer.d/override.conf <<'EOF'
+        mkdir -p /etc/systemd/system/apt-daily-upgrade.timer.d || exit 1
+        cat > /etc/systemd/system/apt-daily-upgrade.timer.d/override.conf <<'EOF' || exit 1
 [Timer]
 OnCalendar=
 OnCalendar=*-*-* 03:15:00
@@ -67,9 +76,12 @@ RandomizedDelaySec=0
 Persistent=true
 EOF
 
-    dpkg-reconfigure -f noninteractive unattended-upgrades >/dev/null 2>&1 || true
-    if ! systemctl daemon-reload || \
-       ! systemctl enable --now apt-daily.timer apt-daily-upgrade.timer; then
+        systemctl daemon-reload || exit 1
+        systemctl enable apt-daily.timer apt-daily-upgrade.timer || exit 1
+        systemctl restart apt-daily.timer apt-daily-upgrade.timer || exit 1
+        systemctl is-active --quiet apt-daily.timer && systemctl is-active --quiet apt-daily-upgrade.timer || exit 1
+        transaction_pending=0
+    ); then
         error "自动更新定时器启用失败。"
         pause
         return

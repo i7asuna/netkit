@@ -197,31 +197,33 @@ set_ssh_port(){
         return
     fi
 
-    info "正在设置 SSH 端口..."
-    if ! set_sshd_options "Port=${ssh_port}"; then
-        error "SSHD 配置写入失败。"
-        pause
-        return
-    fi
-
-    if command -v ufw >/dev/null 2>&1; then
-        if ! ufw allow "${ssh_port}/tcp" comment "SSH" >/dev/null; then
-            error "SSH 新端口的 UFW 规则添加失败，SSH 服务未重启。"
-            pause
-            return
+    if ! (
+        transaction_begin || exit 1
+        transaction_save "$SSHD_CONFIG_FILE" || exit 1
+        transaction_save_firewall || exit 1
+        ssh_unit=ssh.service
+        if [[ $(systemctl show -p LoadState --value ssh.service) != loaded ]]; then
+            ssh_unit=sshd.service
         fi
+        transaction_save_service "$ssh_unit"
+        transaction_pending=1
+        set_sshd_options "Port=${ssh_port}" || exit 1
+        if command -v ufw >/dev/null 2>&1; then
+            ufw allow "${ssh_port}/tcp" comment "SSH" >/dev/null || exit 1
+        fi
+        systemctl restart "$ssh_unit" || exit 1
+        ss -ltnH "sport = :${ssh_port}" | awk 'END { exit (NR == 0) }' || exit 1
         if [[ "$ssh_port" != "$old_ssh_port" ]]; then
-            ufw delete allow "${old_ssh_port}/tcp" >/dev/null 2>&1 || true
-            if [[ "$old_ssh_port" == "22" ]]; then
-                ufw delete allow OpenSSH >/dev/null 2>&1 || true
+            remove_ufw_port_rule "$old_ssh_port" tcp || exit 1
+            if [[ "$old_ssh_port" == 22 ]]; then
+                remove_ufw_allow_rule OpenSSH || exit 1
             fi
         fi
-    fi
-
-    if ! restart_ssh_service; then
-        error "SSH 服务重启失败，请检查 SSHD 配置和服务状态。"
+        transaction_pending=0
+    ); then
+        error "未能完成 SSH 端口更新。"
         pause
-        return
+        return 0
     fi
 
     success "SSH 端口已设置为 ${ssh_port}，防火墙规则已更新。"
