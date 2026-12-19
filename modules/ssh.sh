@@ -243,7 +243,7 @@ set_ssh_key(){
         return 0
     fi
 
-    read -e -r -p "$(prompt_text "请输入 SSH 公钥（输入 0 取消）: ")" public_key
+    read -e -r -p "$(prompt_text "请输入新的 SSH 公钥，将替换现有公钥（输入 0 取消）: ")" public_key
     public_key=$(trim_edges "$public_key")
     cancel_input "$public_key" && return
 
@@ -260,7 +260,8 @@ set_ssh_key(){
         return 0
     fi
 
-    if ! temp_key=$(mktemp); then
+    if ! mkdir -p "$key_dir" || ! chmod 700 "$key_dir" || \
+       ! temp_key=$(mktemp "${key_dir}/.netkit-key.XXXXXX"); then
         error "无法创建公钥校验临时文件。"
         pause
         return 0
@@ -272,17 +273,16 @@ set_ssh_key(){
         pause
         return 0
     fi
-    rm -f -- "$temp_key"
-
-    if ! mkdir -p "$key_dir" || ! chmod 700 "$key_dir" || \
-       ! backup_dir=$(mktemp -d); then
-        error "无法准备 SSH 密钥目录或临时回滚目录。"
+    if ! backup_dir=$(mktemp -d); then
+        rm -f -- "$temp_key"
+        error "无法创建 SSH 密钥的临时回滚目录。"
         pause
         return 0
     fi
-    [[ -e "${key_dir}/authorized_keys" ]] && had_keys=1
+    [[ -e "${key_dir}/authorized_keys" || -L "${key_dir}/authorized_keys" ]] && had_keys=1
     if ! cp -p "$config_file" "${backup_dir}/sshd_config" || \
-       { (( had_keys == 1 )) && ! cp -p "${key_dir}/authorized_keys" "${backup_dir}/authorized_keys"; }; then
+       { (( had_keys == 1 )) && ! cp -pP "${key_dir}/authorized_keys" "${backup_dir}/authorized_keys"; }; then
+        rm -f -- "$temp_key"
         error "SSH 配置备份失败，现有密钥和登录设置未修改。"
         if ! rm -f -- "${backup_dir}/sshd_config" "${backup_dir}/authorized_keys" || ! rmdir -- "$backup_dir"; then
             warning "无法清理临时回滚目录：${backup_dir}。"
@@ -291,10 +291,7 @@ set_ssh_key(){
         return 0
     fi
 
-    # 保留已有公钥；即使新密钥尚未在另一终端验证，旧密钥仍可登录。
-    if ! { grep -qxF -- "$public_key" "${key_dir}/authorized_keys" 2>/dev/null ||
-           printf '\n%s\n' "$public_key" >> "${key_dir}/authorized_keys"; } || \
-       ! chmod 600 "${key_dir}/authorized_keys" || \
+    if ! chmod 600 "$temp_key" || ! mv -fT -- "$temp_key" "${key_dir}/authorized_keys" || \
        ! set_sshd_options \
         "PasswordAuthentication=no" \
         "PubkeyAuthentication=yes" \
@@ -302,10 +299,11 @@ set_ssh_key(){
        ! sshd -t -f "$config_file" || ! restart_ssh_service; then
         cp -p "${backup_dir}/sshd_config" "$config_file" || restored=0
         if (( had_keys == 1 )); then
-            cp -p "${backup_dir}/authorized_keys" "${key_dir}/authorized_keys" || restored=0
+            cp -pP --remove-destination "${backup_dir}/authorized_keys" "${key_dir}/authorized_keys" || restored=0
         else
             rm -f -- "${key_dir}/authorized_keys" || restored=0
         fi
+        rm -f -- "$temp_key"
         if (( restored == 1 )); then
             error "SSH 密钥设置失败，已恢复原密钥和 SSHD 配置。"
             if ! restart_ssh_service; then
@@ -318,7 +316,7 @@ set_ssh_key(){
             return 0
         fi
     else
-        success "SSH 公钥已校验并添加，原有公钥已保留，全局密码登录配置已关闭。"
+        success "SSH 公钥已替换，authorized_keys 只保留新公钥，全局密码登录配置已关闭。"
     fi
 
     if ! rm -f -- "${backup_dir}/sshd_config" "${backup_dir}/authorized_keys" || ! rmdir -- "$backup_dir"; then
